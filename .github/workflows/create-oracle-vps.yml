@@ -2,7 +2,7 @@ name: Create Oracle Always Free VPS
 
 on:
   schedule:
-    - cron: '3,13,23,33,43,53 * * * *'
+    - cron: '7 */5 * * *'
   workflow_dispatch:
     inputs:
       ocpus:
@@ -15,14 +15,19 @@ on:
         description: 'Boot Volume GB (200 or 100)'
         default: '200'
 
+concurrency:
+  group: oracle-vps-retry
+  cancel-in-progress: false
+
 jobs:
   provision:
     runs-on: ubuntu-latest
+    timeout-minutes: 340
     steps:
       - name: Install OCI SDK
         run: pip install --quiet oci
 
-      - name: Try Creating VPS
+      - name: Continuous 5.5h Auto-Retry for VPS
         env:
           OCI_CONFIG_JSON: ${{ secrets.OCI_CONFIG_JSON }}
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
@@ -30,7 +35,7 @@ jobs:
           MEMORY_GB: ${{ inputs.memory_gb || '12' }}
           BOOT_GB: ${{ inputs.boot_gb || '200' }}
         run: |
-          python3 - << 'PYEOF'
+          python3 -u - << 'PYEOF'
           import json, os, sys, time, oci
 
           cfg = json.loads(os.environ["OCI_CONFIG_JSON"])
@@ -68,15 +73,15 @@ jobs:
           ).data
           standard_imgs = [img for img in images if "Minimal" not in img.display_name]
           image = standard_imgs[0] if standard_imgs else images[0]
-          print("Connected to Oracle Cloud API successfully. Image resolved.")
+          print("Connected to Oracle Cloud API successfully. Starting 5.5h continuous retry loop (every 60s)...")
 
           ocpus = float(os.environ.get("OCPUS", "2"))
           memory_gb = float(os.environ.get("MEMORY_GB", "12"))
           boot_gb = int(os.environ.get("BOOT_GB", "200"))
 
-          for attempt in range(1, 4):
+          max_attempts = 320
+          for attempt in range(1, max_attempts + 1):
               try:
-                  print(f"Attempt {attempt}/3: Requesting instance ({ocpus} OCPU, {memory_gb} GB RAM)...")
                   compute.launch_instance(
                       oci.core.models.LaunchInstanceDetails(
                           availability_domain=ad_name,
@@ -99,17 +104,17 @@ jobs:
                           metadata={"ssh_authorized_keys": cfg["ssh_public_key"]},
                       )
                   )
-                  print("SUCCESS! Instance created. Check Oracle Cloud Console for details.")
+                  print(f"SUCCESS on attempt {attempt}! Instance created. Check Oracle Cloud Console.")
                   sys.exit(0)
               except oci.exceptions.ServiceError as e:
                   msg = str(e.message)
                   if e.status in (500, 429) or "Out of host capacity" in msg or "Out of capacity" in msg:
-                      print(f"Attempt {attempt}/3: Out of capacity (status {e.status}).")
-                      if attempt < 3:
-                          time.sleep(15)
+                      if attempt == 1 or attempt % 10 == 0:
+                          print(f"Attempt {attempt}/{max_attempts}: Still out of capacity (status {e.status}). Retrying every 60s...")
+                      time.sleep(60)
                   else:
                       print(f"OCI API ERROR (status {e.status}): {msg}")
                       sys.exit(1)
 
-          print("Capacity still full. Will automatically retry in 30 minutes.")
+          print("Finished 5.5h retry window. Run workflow again or wait for next cycle.")
           PYEOF
