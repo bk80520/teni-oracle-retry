@@ -1,0 +1,131 @@
+name: Create Oracle Always Free VPS
+
+on:
+  schedule:
+    - cron: '0,30 * * * *'
+  workflow_dispatch:
+    inputs:
+      ocpus:
+        description: 'OCPUs (2 for 12GB, 1 for 6GB)'
+        default: '2'
+      memory_gb:
+        description: 'Memory GB (12 or 6)'
+        default: '12'
+      boot_gb:
+        description: 'Boot Volume GB (200 or 100)'
+        default: '200'
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install OCI SDK
+        run: pip install --quiet oci
+
+      - name: Try Creating teni-rellix-vps
+        env:
+          OCI_CONFIG_JSON: ${{ secrets.OCI_CONFIG_JSON }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCPUS: ${{ inputs.ocpus || '2' }}
+          MEMORY_GB: ${{ inputs.memory_gb || '12' }}
+          BOOT_GB: ${{ inputs.boot_gb || '200' }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, sys, time, oci
+
+          cfg = json.loads(os.environ["OCI_CONFIG_JSON"])
+          key_path = "/tmp/oci_api_key.pem"
+          with open(key_path, "w") as f:
+              f.write(os.environ["OCI_PRIVATE_KEY"].strip() + "\n")
+          os.chmod(key_path, 0o600)
+
+          oci_config = {
+              "user": cfg["user"],
+              "fingerprint": cfg["fingerprint"],
+              "tenancy": cfg["tenancy"],
+              "region": cfg["region"],
+              "key_file": key_path,
+          }
+
+          compute = oci.core.ComputeClient(oci_config)
+          identity = oci.identity.IdentityClient(oci_config)
+          vnet = oci.core.VirtualNetworkClient(oci_config)
+          tenancy = cfg["tenancy"]
+
+          def print_public_ip(instance_id):
+              for _ in range(12):
+                  vnics = compute.list_vnic_attachments(compartment_id=tenancy, instance_id=instance_id).data
+                  for v in vnics:
+                      if v.lifecycle_state == "ATTACHED":
+                          vnic = vnet.get_vnic(v.vnic_id).data
+                          if vnic.public_ip:
+                              print(f"PUBLIC_IP: {vnic.public_ip} | USERNAME: ubuntu")
+                              return
+                  time.sleep(5)
+              print("Instance created! Check Oracle Cloud Console for Public IP.")
+
+          existing = compute.list_instances(compartment_id=tenancy, display_name="teni-rellix-vps").data
+          active = [i for i in existing if i.lifecycle_state in ("PROVISIONING", "RUNNING", "STARTING", "STOPPING", "STOPPED")]
+          if active:
+              inst = active[0]
+              print(f"ALREADY EXISTS! teni-rellix-vps is {inst.lifecycle_state} (ID: {inst.id})")
+              print_public_ip(inst.id)
+              sys.exit(0)
+
+          ad_name = identity.list_availability_domains(tenancy).data[0].name
+          images = compute.list_images(
+              compartment_id=tenancy,
+              operating_system="Canonical Ubuntu",
+              operating_system_version="24.04",
+              shape="VM.Standard.A1.Flex",
+              sort_by="TIMECREATED",
+              sort_order="DESC",
+          ).data
+          standard_imgs = [img for img in images if "Minimal" not in img.display_name]
+          image = standard_imgs[0] if standard_imgs else images[0]
+          print(f"Target AD: {ad_name} | Image: {image.display_name}")
+
+          ocpus = float(os.environ.get("OCPUS", "2"))
+          memory_gb = float(os.environ.get("MEMORY_GB", "12"))
+          boot_gb = int(os.environ.get("BOOT_GB", "200"))
+
+          for attempt in range(1, 4):
+              try:
+                  print(f"Attempt {attempt}/3: Launching teni-rellix-vps ({ocpus} OCPU, {memory_gb} GB RAM, {boot_gb} GB)...")
+                  resp = compute.launch_instance(
+                      oci.core.models.LaunchInstanceDetails(
+                          availability_domain=ad_name,
+                          compartment_id=tenancy,
+                          display_name="teni-rellix-vps",
+                          shape="VM.Standard.A1.Flex",
+                          shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+                              ocpus=ocpus,
+                              memory_in_gbs=memory_gb,
+                          ),
+                          create_vnic_details=oci.core.models.CreateVnicDetails(
+                              subnet_id=cfg["subnet_id"],
+                              assign_public_ip=True,
+                          ),
+                          source_details=oci.core.models.InstanceSourceViaImageDetails(
+                              source_type="image",
+                              image_id=image.id,
+                              boot_volume_size_in_gbs=boot_gb,
+                          ),
+                          metadata={"ssh_authorized_keys": cfg["ssh_public_key"]},
+                      )
+                  )
+                  print(f"SUCCESS! Instance teni-rellix-vps CREATED! ID: {resp.data.id}")
+                  print_public_ip(resp.data.id)
+                  sys.exit(0)
+              except oci.exceptions.ServiceError as e:
+                  msg = str(e.message)
+                  if e.status in (500, 429) or "Out of host capacity" in msg or "Out of capacity" in msg:
+                      print(f"Attempt {attempt}/3: Out of capacity ({e.status}: {msg})")
+                      if attempt < 3:
+                          time.sleep(15)
+                  else:
+                      print(f"ERROR ({e.status}): {msg}")
+                      sys.exit(1)
+
+          print("Dubai AD-1 capacity still full. Will automatically retry in 30 minutes.")
+          PYEOF
