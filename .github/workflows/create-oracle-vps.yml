@@ -22,7 +22,7 @@ jobs:
       - name: Install OCI SDK
         run: pip install --quiet oci
 
-      - name: Try Creating teni-rellix-vps
+      - name: Try Creating VPS
         env:
           OCI_CONFIG_JSON: ${{ secrets.OCI_CONFIG_JSON }}
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
@@ -49,27 +49,12 @@ jobs:
 
           compute = oci.core.ComputeClient(oci_config)
           identity = oci.identity.IdentityClient(oci_config)
-          vnet = oci.core.VirtualNetworkClient(oci_config)
           tenancy = cfg["tenancy"]
-
-          def print_public_ip(instance_id):
-              for _ in range(12):
-                  vnics = compute.list_vnic_attachments(compartment_id=tenancy, instance_id=instance_id).data
-                  for v in vnics:
-                      if v.lifecycle_state == "ATTACHED":
-                          vnic = vnet.get_vnic(v.vnic_id).data
-                          if vnic.public_ip:
-                              print(f"PUBLIC_IP: {vnic.public_ip} | USERNAME: ubuntu")
-                              return
-                  time.sleep(5)
-              print("Instance created! Check Oracle Cloud Console for Public IP.")
 
           existing = compute.list_instances(compartment_id=tenancy, display_name="teni-rellix-vps").data
           active = [i for i in existing if i.lifecycle_state in ("PROVISIONING", "RUNNING", "STARTING", "STOPPING", "STOPPED")]
           if active:
-              inst = active[0]
-              print(f"ALREADY EXISTS! teni-rellix-vps is {inst.lifecycle_state} (ID: {inst.id})")
-              print_public_ip(inst.id)
+              print("ALREADY EXISTS: Instance is active. Check Oracle Cloud Console.")
               sys.exit(0)
 
           ad_name = identity.list_availability_domains(tenancy).data[0].name
@@ -83,7 +68,7 @@ jobs:
           ).data
           standard_imgs = [img for img in images if "Minimal" not in img.display_name]
           image = standard_imgs[0] if standard_imgs else images[0]
-          print(f"Target AD: {ad_name} | Image: {image.display_name}")
+          print("Connected to Oracle Cloud API successfully. Image resolved.")
 
           ocpus = float(os.environ.get("OCPUS", "2"))
           memory_gb = float(os.environ.get("MEMORY_GB", "12"))
@@ -91,8 +76,8 @@ jobs:
 
           for attempt in range(1, 4):
               try:
-                  print(f"Attempt {attempt}/3: Launching teni-rellix-vps ({ocpus} OCPU, {memory_gb} GB RAM, {boot_gb} GB)...")
-                  resp = compute.launch_instance(
+                  print(f"Attempt {attempt}/3: Requesting instance ({ocpus} OCPU, {memory_gb} GB RAM)...")
+                  compute.launch_instance(
                       oci.core.models.LaunchInstanceDetails(
                           availability_domain=ad_name,
                           compartment_id=tenancy,
@@ -114,18 +99,17 @@ jobs:
                           metadata={"ssh_authorized_keys": cfg["ssh_public_key"]},
                       )
                   )
-                  print(f"SUCCESS! Instance teni-rellix-vps CREATED! ID: {resp.data.id}")
-                  print_public_ip(resp.data.id)
+                  print("SUCCESS! Instance created. Check Oracle Cloud Console for details.")
                   sys.exit(0)
               except oci.exceptions.ServiceError as e:
                   msg = str(e.message)
                   if e.status in (500, 429) or "Out of host capacity" in msg or "Out of capacity" in msg:
-                      print(f"Attempt {attempt}/3: Out of capacity ({e.status}: {msg})")
+                      print(f"Attempt {attempt}/3: Out of capacity (status {e.status}).")
                       if attempt < 3:
                           time.sleep(15)
                   else:
-                      print(f"ERROR ({e.status}): {msg}")
+                      print(f"OCI API ERROR (status {e.status}): {msg}")
                       sys.exit(1)
 
-          print("Dubai AD-1 capacity still full. Will automatically retry in 30 minutes.")
+          print("Capacity still full. Will automatically retry in 30 minutes.")
           PYEOF
